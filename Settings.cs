@@ -39,19 +39,34 @@ internal class Settings : JsonModSettings
     [Description("处决时射出的子弹会一路修正方向、追着标记目标飞（需要安装 AdaptiveArsenal；原版弹道在出膛瞬间结算，无法追踪）。关掉则退回「出膛即锁定提前量」的旧行为。")]
     public bool HomingBullets = DefaultHomingBullets;
     [Name("追踪强度")]
-    [Description("子弹飞行中转向追踪标记的力度。0.5 = 当前调校值；0.2 几乎不打弯，3 = 转得最急、最能咬住高速横移的目标。")]
+    [Description("子弹飞行中转向追踪标记的力度，3 = 当前调校值（滑条上限）；0.2 几乎不打弯。注意：它只管「每帧最多转多少度」，实际修正量通常由下面的「每帧修正次数」决定，所以小误差时拉它几乎看不出变化。")]
     [Slider(0.2f, 3f)]
     public float HomingStrength = DefaultHomingStrength;
 
+    [Name("每帧修正次数")]
+    [Description("一帧之内把方向修正做几次，4 = 当前调校值（每帧修掉剩余夹角的 87%），1 = 每帧只修一次（40%），8 = 98%。同一帧的总时长被拆给这几次，所以每帧最多转多少度的上限不变。子弹的位置每物理步才更新一次，所以这几次修的是同一段位移——想要真的「转得更快」仍然要拉追踪强度。立刻生效。")]
+    [Slider(1f, 8f)]
+    public int CorrectionPasses = DefaultCorrectionPasses;
+
     [Name("小体型瞄准点")]
-    [Description("松鸡、兔子这类小目标朝哪里打：0 = 动物根部（脚下），1 = 它身体胶囊的中心，中间值 = 两者之间。标记已经落在身体中心上了，所以 1.0 = 正中心，调小则更贴脚下（用来抵消飞行中的下坠感）。调整后立刻生效，不用重新标记。")]
+    [Description("松鸡、兔子这类小目标朝哪里打：0 = 动物根部（脚下），1 = 它身体胶囊的中心，中间值 = 两者之间。标记已经落在身体中心上了，所以 1.0 = 正中心，调小则更贴脚下（用来抵消飞行中的下坠感）。0.73 = 当前调校值。调整后立刻生效，不用重新标记。")]
     [Slider(0f, 1f)]
     public float PreyAimFraction = DefaultPreyAimFraction;
 
     [Name("近失补偿半径")]
-    [Description("弹道从标记猎物的伤害碰撞体该距离（米）以内擦过时，按命中结算（0 = 仅精确接触才算）。补偿真实弹头直径与瞄准容错——只要求贴近，不要求正中。0.1-0.2 偏保守，0.6 = 当前调校值；越大越容易把擦身而过算成命中。立刻生效。")]
-    [Slider(0f, 1.0f)]
+    [Description("弹道从标记猎物的伤害碰撞体该距离（米）以内擦过时，按命中结算（0 = 仅精确接触才算）。补偿真实弹头直径与瞄准容错——只要求贴近，不要求正中。2.0 = 当前调校值（滑条上限）：非常宽松，偏离 2 米以内的弹道都会被算成命中；0.1-0.2 偏保守。立刻生效。")]
+    [Slider(0f, 2f)]
     public float NearMissRadius = DefaultNearMissRadius;
+
+    [Name("扫掠采样间距")]
+    [Description("管状扫掠检测沿弹道每隔多少米取一个采样点。0.19 = 当前调校值。调小更精细但每帧多花时间；调大到超过近失半径的两倍时，采样球之间会出现空隙，细小的碰撞体可能被整段跳过。立刻生效。")]
+    [Slider(0.05f, 0.5f)]
+    public float TubeSampleSpacing = DefaultTubeSampleSpacing;
+
+    [Name("扫掠最大采样数")]
+    [Description("单帧扫掠最多取多少个采样点；它和采样间距一起决定扫掠能覆盖多长一段弹道（(n-1) x 间距），也决定子弹速度上限（超过覆盖长度的速度会被钳制）。512 x 0.19 ≈ 97 米 = 当前调校值。调大能覆盖更长的单帧位移，但每帧的碰撞体距离测试次数也线性增长。立刻生效。")]
+    [Slider(16f, 512f)]
+    public int TubeMaxSamples = DefaultTubeMaxSamples;
 
     [Name("标记回退半径")]
     [Description("准星射线完全没有碰到动物时，允许退而求其次的直线距离（米）：把射线到最近活物体包围盒的距离小于该值的动物认作「准星看着的那只」，再按正常流程定点。用于毛皮伸出碰撞体的情况（例如狼仰头嚎叫时的头部）。0 = 关闭回退；1.2 = 当前调校值（覆盖实测的 0.90 米与 1.14 米）。立刻生效。")]
@@ -60,8 +75,11 @@ internal class Settings : JsonModSettings
 #else
     internal bool HomingBullets = DefaultHomingBullets;
     internal float HomingStrength = DefaultHomingStrength;
+    internal int CorrectionPasses = DefaultCorrectionPasses;
     internal float PreyAimFraction = DefaultPreyAimFraction;
     internal float NearMissRadius = DefaultNearMissRadius;
+    internal float TubeSampleSpacing = DefaultTubeSampleSpacing;
+    internal int TubeMaxSamples = DefaultTubeMaxSamples;
     internal float MarkFallbackRadius = DefaultMarkFallbackRadius;
 #endif
 
@@ -117,7 +135,7 @@ internal class Settings : JsonModSettings
     [Section("体力消耗")]
 
     [Name("疲劳每秒消耗")]
-    [Description("标记模式期间每秒消耗疲劳上限的百分比（按真实时间计），1 = 每秒烧掉总量的 1%，满疲劳约 100 秒耗空。疲劳耗尽时模式自动退出；完全力竭时无法进入死神之眼。")]
+    [Description("标记模式期间每秒消耗疲劳上限的百分比（按真实时间计），0.29 = 当前调校值（满疲劳约 345 秒耗空）；1 = 每秒烧掉总量的 1%，满疲劳约 100 秒耗空。疲劳耗尽时模式自动退出；完全力竭时无法进入死神之眼。")]
     [Slider(0.0f, 10f)]
     public float FatiguePerSecond = DefaultFatiguePerSecond;
 
@@ -128,7 +146,7 @@ internal class Settings : JsonModSettings
     public bool YellowOverlay = true;
 
     [Name("滤镜不透明度")]
-    [Description("黄色滤镜的浓度，0 = 全透明（等于关闭滤镜）。")]
+    [Description("黄色滤镜的浓度，0 = 全透明（等于关闭滤镜）。0.28 = 当前调校值。")]
     [Slider(0f, 0.6f)]
     public float OverlayOpacity = DefaultOverlayOpacity;
 
@@ -175,13 +193,22 @@ internal class Settings : JsonModSettings
     internal const bool DefaultHomingBullets = true;
 
     /// <summary>Steering authority while a round is in flight: 0.2 barely bends, 3 is the sharpest.</summary>
-    internal const float DefaultHomingStrength = 0.5f;
+    internal const float DefaultHomingStrength = 3f;
+
+    /// <summary>Steering corrections per frame; the frame's delta is split between them.</summary>
+    internal const int DefaultCorrectionPasses = 4;
 
     /// <summary>Where small prey is aimed: 0 = the root, 1 = the marked surface, between = inside the body.</summary>
-    internal const float DefaultPreyAimFraction = 0.7f;
+    internal const float DefaultPreyAimFraction = 0.73f;
 
     /// <summary>Largest ray-to-damage-capsule pass (metres) still resolved as a hit.</summary>
-    internal const float DefaultNearMissRadius = 0.6f;
+    internal const float DefaultNearMissRadius = 2f;
+
+    /// <summary>Tube-test sample interval in metres: how finely the swept segment is walked.</summary>
+    internal const float DefaultTubeSampleSpacing = 0.19f;
+
+    /// <summary>Cap on tube-test samples; spacing x (n-1) is the swept length one frame can cover.</summary>
+    internal const int DefaultTubeMaxSamples = 512;
 
     /// <summary>
     /// Largest ray-to-body distance (metres) that still counts as "the crosshair is on that
@@ -203,16 +230,16 @@ internal class Settings : JsonModSettings
     internal const float DefaultExitLerpSpeed = 8f;
 
     /// <summary>Fatigue burned per real second, as a percentage of the maximum.</summary>
-    internal const float DefaultFatiguePerSecond = 1f;
+    internal const float DefaultFatiguePerSecond = 0.29f;
 
     /// <summary>Opacity of the yellow filter (0 = off).</summary>
-    internal const float DefaultOverlayOpacity = 0.22f;
+    internal const float DefaultOverlayOpacity = 0.28f;
 
     /// <summary>Revolver skill level (1-5) that unlocks Dead Eye.</summary>
     internal const int DefaultRequiredRevolverLevel = 3;
 
     /// <summary>Playback volume of the entering / marking sounds.</summary>
-    internal const float DefaultSoundVolume = 0.8f;
+    internal const float DefaultSoundVolume = 1f;
 
     /// <summary>Width of the scratch-wipe light band, as a fraction of the screen width.</summary>
     internal const float DefaultScratchBlobWidth = 1.0f;

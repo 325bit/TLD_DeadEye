@@ -24,9 +24,57 @@ internal static class HomingSteering
     private const float AlignWindowSeconds = 0.1f; // real time after spawn in which the muzzle error may be cancelled outright
     private const float ResidualDegrees = 0.5f;    // per frame: heading drift away from the commanded velocity
     private const float ResidualMinSpeed = 30f;    // below this the round is dying and the frame timing dominates
-    private const float SampleSpacing = 0.25f;    // tube-test interval: consecutive r=0.1 spheres overlap without gaps
-    private const int MaxPathSamples = 128;       // cap on tube-test samples: 0.25 m x 127 = 32 m of swept segment
     private const int TraceLimit = 8;             // distances kept per round (first 7, then the latest)
+
+    /// <summary>
+    /// Tube-test sample interval in metres, read LIVE from the debug panel (§10 #26) so the
+    /// sweep can be retuned without a rebuild. Clamped: a zero from a hand-edited JSON would
+    /// otherwise divide the walk into an unbounded number of samples.
+    /// </summary>
+    private static float SampleSpacing
+    {
+        get
+        {
+            float value = DeadEyeMod.Settings != null
+                ? DeadEyeMod.Settings.TubeSampleSpacing
+                : Settings.DefaultTubeSampleSpacing;
+            return Mathf.Clamp(value, 0.02f, 1f);
+        }
+    }
+
+    /// <summary>
+    /// Cap on tube-test samples, read LIVE from the debug panel (§10 #26). Spacing x (n - 1) is
+    /// the swept length one frame can cover, and <see cref="MaxCoveredSpeed"/> is derived from
+    /// exactly that product — raising this slider is the only way to let faster rounds be
+    /// sampled whole.
+    /// </summary>
+    private static int MaxPathSamples
+    {
+        get
+        {
+            int value = DeadEyeMod.Settings != null
+                ? DeadEyeMod.Settings.TubeMaxSamples
+                : Settings.DefaultTubeMaxSamples;
+            return Mathf.Clamp(value, 2, 1024);
+        }
+    }
+
+    /// <summary>
+    /// Steering corrections per rendered frame, read LIVE from the debug panel (§10 #44). The
+    /// frame's delta time is divided between them, so n passes correct up to
+    /// <c>1 - (1 - CorrectionGain)^n</c> of the remaining angle — 0.4, 0.64, 0.78, 0.87 for
+    /// 1-4 — while the turn-rate ceiling stays where the strength setting put it.
+    /// </summary>
+    private static int CorrectionPasses
+    {
+        get
+        {
+            int value = DeadEyeMod.Settings != null
+                ? DeadEyeMod.Settings.CorrectionPasses
+                : Settings.DefaultCorrectionPasses;
+            return Mathf.Clamp(value, 1, 8);
+        }
+    }
 
     private sealed class Entry
     {
@@ -153,7 +201,8 @@ internal static class HomingSteering
     /// Fastest round the tube test can still cover. The swept segment between two observed
     /// positions is one physics step of world travel, so the budget is expressed in metres and
     /// divided by the step — with anything faster the test would sample only the front of the
-    /// segment and miss the animals further along it.
+    /// segment and miss the animals further along it. Both factors are live debug knobs, so the
+    /// ceiling moves the moment the sampling is retuned.
     /// </summary>
     internal static float MaxCoveredSpeed
         => SampleSpacing * (MaxPathSamples - 1) * 0.8f / Mathf.Max(0.001f, Time.fixedDeltaTime);
@@ -720,6 +769,24 @@ internal static class HomingSteering
 
             if (!entry.Resolved)
             {
+                // The contact can be the ONLY look the tube test gets at the segment that
+                // actually reached the animal: at 1500 m/s one physics step is 30 m, so a
+                // round can pass clean through a rabbit and die on the ground beside it.
+                // Measured 2026-12-08: 5 of 26 rounds, closest pass 0.23-0.90 m, every one
+                // reported "hitbox never crossed" and "ended on scenery" — the path test had
+                // never seen that segment, because this branch tore the round down first.
+                // Test the TRUE final segment before the scenery contact wins; the contact
+                // point is exact, so nothing has to be extrapolated (§10 #45).
+                if (!RoundResolution.IsDamageable(collider) && entry.HasLastPos)
+                {
+                    Vector3 finalSweep = point - entry.LastPos;
+                    if (finalSweep.sqrMagnitude > 0.0001f)
+                        TestHitbox(entry, entry.LastPos, finalSweep);
+                }
+
+                if (entry.Resolved)
+                    return true; // the path test resolved it on the animal; scenery is moot
+
                 entry.Resolved = true;
                 RecordImpact(entry, collider, point);
                 Vector3 forward = Vector3.forward;
@@ -872,15 +939,25 @@ internal static class HomingSteering
                     }
                 }
 
-                float errorRad = Vector3.Angle(dir, aim) * Mathf.Deg2Rad;
-
                 // Many small steps instead of one snap: correct a fraction of the remaining
                 // angle per frame, capped by the strength-derived turn rate. Small errors
-                // therefore barely bend the flight at all.
-                float step = Mathf.Min(turnRate * Time.deltaTime, errorRad * CorrectionGain);
-                step = Mathf.Min(step, errorRad);
+                // therefore barely bend the flight at all. The frame budget is SPLIT across
+                // the passes (§10 #44), never multiplied: the round's transform still advances
+                // once per physics step, so extra passes act on the same segment.
+                Vector3 steered = dir;
+                int passes = CorrectionPasses;
+                float passDelta = Time.deltaTime / passes;
+                for (int p = 0; p < passes; p++)
+                {
+                    float errorRad = Vector3.Angle(steered, aim) * Mathf.Deg2Rad;
+                    if (errorRad <= 0f)
+                        break;
 
-                Vector3 steered = Vector3.RotateTowards(dir, aim, step, 0f);
+                    float step = Mathf.Min(turnRate * passDelta, errorRad * CorrectionGain);
+                    step = Mathf.Min(step, errorRad);
+                    steered = Vector3.RotateTowards(steered, aim, step, 0f);
+                }
+
                 entry.Body.velocity = steered * speed;
                 entry.Commanded = steered * speed;
                 entry.HasCommanded = true;
